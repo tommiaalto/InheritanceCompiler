@@ -125,7 +125,7 @@ class DataclassLowering(ast.NodeTransformer):
                 statement
                 for statement in node.body
                 if isinstance(statement, ast.FunctionDef)
-                and statement.name in {'__post_init__', '__post__init__'}
+                and statement.name == '__post_init__'
             ),
             None,
         )

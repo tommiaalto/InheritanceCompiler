@@ -42,8 +42,8 @@ within these lists) are not supported; use an empty list instead of `None`.
 Classes decorated with `@dataclass` (including `frozen=True`) are lowered to
 explicit annotated classes with generated `__init__` methods before the normal
 compiler passes run. Field defaults, `dataclasses.field(default=...)`, and
-`__post_init__` and its `__post__init__` alias are supported; the hook is
-renamed internally because Numba does not support dunder method names.
+`__post_init__` is supported; the hook is renamed internally because Numba
+does not support dunder method names.
 `default_factory` is not supported yet.
 
 Numba array annotations such as `types.float64[:]` and `types.float64[:, :]` can

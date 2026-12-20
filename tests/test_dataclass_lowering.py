@@ -80,28 +80,6 @@ class Item:
 
         self.assertEqual(item.get_count(namespace['__registry']), 3)
 
-    def test_post_double_init_alias(self):
-        source = '''
-from dataclasses import dataclass
-
-@dataclass
-class AliasMeasurement:
-    value: float
-
-    def __post__init__(self):
-        self.value += 1.0
-
-    def get_value(self) -> float:
-        return self.value
-'''
-        _, jit_code = transpile_code(source)
-        namespace = {'__name__': 'dataclass_post_alias_test'}
-        exec(jit_code, namespace)
-
-        measurement = namespace['AliasMeasurement'](value=2.0)
-
-        self.assertEqual(measurement.get_value(namespace['__registry']), 3.0)
-
 
 if __name__ == '__main__':
     unittest.main()
