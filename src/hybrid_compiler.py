@@ -206,13 +206,172 @@ class Ptr:
 
 
 def _is_marked(decorators: list[ast.expr]) -> bool:
-    """True if the decorator list contains `c` or `c()`."""
+    """True if the decorator list contains `compiled`, `c`, or their calls."""
     for d in decorators:
-        if isinstance(d, ast.Name) and d.id == "compiled":
+        if isinstance(d, ast.Name) and d.id in {"compiled", "c"}:
             return True
-        if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "compiled":
+        if (
+            isinstance(d, ast.Call)
+            and isinstance(d.func, ast.Name)
+            and d.func.id in {"compiled", "c"}
+        ):
             return True
     return False
+
+
+def _is_dataclass_decorator(decorator: ast.expr) -> bool:
+    if isinstance(decorator, ast.Name) and decorator.id == "dataclass":
+        return True
+    if isinstance(decorator, ast.Attribute) and decorator.attr == "dataclass":
+        return True
+    if isinstance(decorator, ast.Call):
+        return _is_dataclass_decorator(decorator.func)
+    return False
+
+
+def _dataclass_field_default(field: ast.AnnAssign):
+    if field.value is None:
+        return None
+
+    is_field_call = (
+        isinstance(field.value, ast.Call)
+        and (
+            (isinstance(field.value.func, ast.Name) and field.value.func.id == "field")
+            or (isinstance(field.value.func, ast.Attribute) and field.value.func.attr == "field")
+        )
+    )
+
+    if is_field_call:
+        for keyword in field.value.keywords:
+            if keyword.arg == "default":
+                return keyword.value
+        if any(keyword.arg == "default_factory" for keyword in field.value.keywords):
+            raise CompileError("dataclasses.field(default_factory=...) is not supported yet.")
+        return None
+
+    return field.value
+
+
+def _lower_dataclass_class(node: ast.ClassDef) -> None:
+    node.decorator_list = [
+        decorator
+        for decorator in node.decorator_list
+        if not _is_dataclass_decorator(decorator)
+    ]
+
+    if any(
+        isinstance(item, ast.FunctionDef) and item.name == "__init__"
+        for item in node.body
+    ):
+        return
+
+    fields = [
+        item
+        for item in node.body
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+    ]
+    init_arguments = ast.arguments(
+        posonlyargs=[],
+        args=[ast.arg(arg="self")],
+        vararg=None,
+        kwonlyargs=[],
+        kw_defaults=[],
+        defaults=[],
+    )
+    init_body = []
+    default_seen = False
+
+    for field in fields:
+        init_arguments.args.append(
+            ast.arg(
+                arg=field.target.id,
+                annotation=copy.deepcopy(field.annotation),
+            )
+        )
+        default_value = _dataclass_field_default(field)
+        field.value = None
+
+        if default_value is not None:
+            default_seen = True
+            init_arguments.defaults.append(copy.deepcopy(default_value))
+        elif default_seen:
+            raise CompileError(
+                f"Non-default dataclass field {field.target.id!r} follows a default field."
+            )
+
+        init_body.append(
+            ast.Assign(
+                targets=[
+                    ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr=field.target.id,
+                        ctx=ast.Store(),
+                    )
+                ],
+                value=ast.Name(id=field.target.id, ctx=ast.Load()),
+            )
+        )
+
+    post_init_method = next(
+        (
+            item
+            for item in node.body
+            if isinstance(item, ast.FunctionDef) and item.name == "__post_init__"
+        ),
+        None,
+    )
+
+    if post_init_method is not None:
+        post_init_method.name = "_dataclass_post_init"
+        init_body.append(
+            ast.Expr(
+                value=ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr="_dataclass_post_init",
+                        ctx=ast.Load(),
+                    ),
+                    args=[],
+                    keywords=[],
+                )
+            )
+        )
+
+    init_method = ast.FunctionDef(
+        name="__init__",
+        args=init_arguments,
+        body=init_body,
+        decorator_list=[],
+        returns=None,
+    )
+    insertion_index = 0
+
+    if (
+        node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    ):
+        insertion_index = 1
+
+    node.body.insert(insertion_index, init_method)
+    ast.fix_missing_locations(node)
+
+
+def _lower_dataclasses(tree: ast.Module) -> ast.Module:
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+
+        has_compiled_marker = any(_is_marked([decorator]) for decorator in node.decorator_list)
+        has_dataclass_marker = any(
+            _is_dataclass_decorator(decorator) for decorator in node.decorator_list
+        )
+
+        if has_compiled_marker and has_dataclass_marker:
+            _lower_dataclass_class(node)
+
+    return tree
 
 
 # =====================================================================
@@ -249,6 +408,7 @@ class HybridCompiler:
     def compile_tree(self, tree: ast.Module) -> str:
         """Compile an already-parsed (possibly merged multi-module) tree.  ClassDef nodes may
         carry an `_hybrid_file` attribute, used to attribute errors to their source file."""
+        tree = _lower_dataclasses(copy.deepcopy(tree))
         self._reset()
         self._parse(tree)
         self._build_mro()

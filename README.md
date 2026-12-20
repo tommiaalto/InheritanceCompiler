@@ -40,3 +40,11 @@ those references and thread the registry through internal calls. When calling
 a compiled jitclass method directly from Python, pass the module's `__registry`
 as the first argument after the instance. Optional lists (or optional entries
 within these lists) are not supported; use an empty list instead of `None`.
+
+## Dataclasses and marker aliases
+
+A class marked with `@compiled` may also use `@dataclass` (including `frozen=True`).
+The hybrid compiler lowers it to an explicit annotated class with a generated
+`__init__`, preserving field defaults, `dataclasses.field(default=...)`, and
+`__post_init__` through a regular internal method name. `default_factory` is not
+supported yet. The `@c` marker alias is accepted alongside `@compiled`.
