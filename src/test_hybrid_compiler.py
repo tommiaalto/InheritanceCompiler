@@ -261,7 +261,7 @@ def test_errors():
                  "list")
     expect_error(base + "@c\nclass A:\n    r: A\n    @c\n    def f(self, o: A) -> None:\n        self.r = o\n",
                  "Python writes pointers")
-    expect_error(base + "@c\nclass A:\n    @c\n    def f(self) -> None:\n        A()\n", "cannot construct")
+    expect_error(base + "@c\nclass A:\n    @c\n    def f(self) -> None:\n        A()\n", "requires a simple dataclass")
     expect_error(base + "@c\nclass A:\n    def g(self):\n        pass\n    @c\n    def f(self) -> None:\n        self.g()\n",
                  "not a @c method")
     expect_error(base + "@c\nclass A:\n    @c\n    def f(self, x: float) -> None:\n        pass\n"

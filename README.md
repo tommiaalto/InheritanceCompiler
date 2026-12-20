@@ -48,3 +48,16 @@ The hybrid compiler lowers it to an explicit annotated class with a generated
 `__init__`, preserving field defaults, `dataclasses.field(default=...)`, and
 `__post_init__` through a regular internal method name. `default_factory` is not
 supported yet. The `@c` marker alias is accepted alongside `@compiled`.
+
+## Compiled object creation and returns
+
+Simple `@compiled` dataclasses with primitive fields can be constructed inside
+`@compiled` methods. The JIT allocates the object's memory array, initializes its
+fields, and returns that array to the Python facade, which takes ownership and
+builds the proxy. Compiled methods may also return existing objects or `None`;
+existing handles resolve through a weak proxy registry without keeping the
+object graph alive artificially.
+
+JIT constructors do not support array/metadata fields or `__post_init__`.
+Assigning object references or list elements inside JIT remains unsupported;
+only primitive field mutation is allowed.
