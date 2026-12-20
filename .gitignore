@@ -3,13 +3,3 @@
 pyproject.toml
 *.egg-info
 .venv/*
-
-# Generated compiler and Numba artifacts
-compiled.py
-_compiled_aot.py
-_compiled_jit.py
-.compiled.hash
-__pycache__/
-*.py[cod]
-*.nbc
-*.nbi

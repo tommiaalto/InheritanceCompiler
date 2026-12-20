@@ -36,16 +36,3 @@ those references and thread the registry through internal calls. When calling
 a compiled jitclass method directly from Python, pass the module's `__registry`
 as the first argument after the instance. Optional lists (or optional entries
 within these lists) are not supported; use an empty list instead of `None`.
-
-## Dataclasses
-
-Classes decorated with `@dataclass` (including `frozen=True`) are lowered to
-explicit annotated classes with generated `__init__` methods before the normal
-compiler passes run. Field defaults, `dataclasses.field(default=...)`, and
-`__post_init__` is supported; the hook is renamed internally because Numba
-does not support dunder method names.
-`default_factory` is not supported yet.
-
-Numba array annotations such as `types.float64[:]` and `types.float64[:, :]` can
-be used for dataclass fields. Multi-module compilation also preserves valid
-`from __future__ import annotations` placement in the generated modules.

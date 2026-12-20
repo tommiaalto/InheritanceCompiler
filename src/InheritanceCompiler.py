@@ -4,169 +4,6 @@ import collections
 import os
 import hashlib
 
-class DataclassLowering(ast.NodeTransformer):
-    """Lower dataclasses to explicit annotated classes with generated init methods."""
-
-    @staticmethod
-    def _is_dataclass_decorator(decorator: ast.expr) -> bool:
-        if isinstance(decorator, ast.Name) and decorator.id == 'dataclass':
-            return True
-        if isinstance(decorator, ast.Attribute) and decorator.attr == 'dataclass':
-            return True
-        if isinstance(decorator, ast.Call):
-            return DataclassLowering._is_dataclass_decorator(decorator.func)
-        return False
-
-    @staticmethod
-    def _is_field_call(call: ast.Call) -> bool:
-        if isinstance(call.func, ast.Name) and call.func.id == 'field':
-            return True
-        if isinstance(call.func, ast.Attribute) and call.func.attr == 'field':
-            return True
-        return False
-
-    def _field_default(self, field: ast.AnnAssign):
-        if field.value is None:
-            return None
-
-        if isinstance(field.value, ast.Call) and self._is_field_call(field.value):
-            default_keyword = next(
-                (keyword for keyword in field.value.keywords if keyword.arg == 'default'),
-                None,
-            )
-            if default_keyword is not None:
-                return default_keyword.value
-
-            if any(keyword.arg == 'default_factory' for keyword in field.value.keywords):
-                raise NotImplementedError(
-                    'dataclasses.field(default_factory=...) is not supported yet.'
-                )
-
-            return None
-
-        return field.value
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
-        node = self.generic_visit(node)
-        dataclass_decorator = next(
-            (
-                decorator
-                for decorator in node.decorator_list
-                if self._is_dataclass_decorator(decorator)
-            ),
-            None,
-        )
-
-        if dataclass_decorator is None:
-            return node
-
-        node.decorator_list = [
-            decorator
-            for decorator in node.decorator_list
-            if decorator is not dataclass_decorator
-        ]
-
-        if any(
-            isinstance(statement, ast.FunctionDef) and statement.name == '__init__'
-            for statement in node.body
-        ):
-            return node
-
-        fields = [
-            statement
-            for statement in node.body
-            if isinstance(statement, ast.AnnAssign)
-            and isinstance(statement.target, ast.Name)
-        ]
-        init_arguments = ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg='self')],
-            vararg=None,
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        )
-        init_body = []
-        default_seen = False
-
-        for field in fields:
-            init_arguments.args.append(
-                ast.arg(
-                    arg=field.target.id,
-                    annotation=copy.deepcopy(field.annotation),
-                )
-            )
-            default_value = self._field_default(field)
-            field.value = None
-
-            if default_value is not None:
-                default_seen = True
-                init_arguments.defaults.append(copy.deepcopy(default_value))
-            elif default_seen:
-                raise ValueError(
-                    f'Non-default dataclass field {field.target.id!r} follows a default field.'
-                )
-
-            init_body.append(
-                ast.Assign(
-                    targets=[
-                        ast.Attribute(
-                            value=ast.Name(id='self', ctx=ast.Load()),
-                            attr=field.target.id,
-                            ctx=ast.Store(),
-                        )
-                    ],
-                    value=ast.Name(id=field.target.id, ctx=ast.Load()),
-                )
-            )
-
-        post_init_method = next(
-            (
-                statement
-                for statement in node.body
-                if isinstance(statement, ast.FunctionDef)
-                and statement.name == '__post_init__'
-            ),
-            None,
-        )
-
-        if post_init_method is not None:
-            post_init_method.name = '_dataclass_post_init'
-            init_body.append(
-                ast.Expr(
-                    value=ast.Call(
-                        func=ast.Attribute(
-                            value=ast.Name(id='self', ctx=ast.Load()),
-                            attr='_dataclass_post_init',
-                            ctx=ast.Load(),
-                        ),
-                        args=[],
-                        keywords=[],
-                    )
-                )
-            )
-
-        init_method = ast.FunctionDef(
-            name='__init__',
-            args=init_arguments,
-            body=init_body,
-            decorator_list=[],
-            returns=None,
-        )
-        insertion_index = 0
-
-        if (
-            node.body
-            and isinstance(node.body[0], ast.Expr)
-            and isinstance(node.body[0].value, ast.Constant)
-            and isinstance(node.body[0].value.value, str)
-        ):
-            insertion_index = 1
-
-        node.body.insert(insertion_index, init_method)
-        return node
-
-
 # ==============================================================================
 # PASS 1: TYPE CHECK INTERCEPTION
 # ==============================================================================
@@ -2205,22 +2042,6 @@ class JITInjector(ast.NodeTransformer):
         return node
 
 
-def _move_future_imports_to_front(node: ast.Module) -> None:
-    future_imports = [
-        statement
-        for statement in node.body
-        if isinstance(statement, ast.ImportFrom)
-        and statement.module == '__future__'
-    ]
-
-    if not future_imports:
-        return
-
-    node.body = future_imports + [
-        statement for statement in node.body if statement not in future_imports
-    ]
-
-
 def _insert_module_imports(node: ast.Module, import_source: str) -> None:
     import_index = 0
     if (
@@ -2324,9 +2145,8 @@ def _combine_module_sources(module_sources: list[tuple[str, str]]) -> str:
 def transpile_code(source_code: str):
     """Executes the pipeline in memory and returns (AOT_code, JIT_code)"""
     tree = ast.parse(source_code)
-
+    
     # Run AST Pipeline
-    tree = DataclassLowering().visit(tree)
     tree = IsInstanceTransformer().visit(tree)
     flattening_pass = FlatteningCompiler()
     tree = flattening_pass.visit(tree)
@@ -2345,7 +2165,6 @@ def transpile_code(source_code: str):
     ]
     aot_tree = CompiledImportRewriter('_aot').visit(aot_tree)
     _insert_module_imports(aot_tree, "from typing import List, Optional\nfrom numba import types")
-    _move_future_imports_to_front(aot_tree)
     aot_code = ast.unparse(aot_tree)
 
     #Jit methods need an additional treatments to assert that instance attributes are not none before being used 
@@ -2355,7 +2174,6 @@ def transpile_code(source_code: str):
     jit_tree = CompiledImportRewriter('_jit').visit(jit_tree)
     jit_tree = JITInjector().visit(jit_tree)
     ast.fix_missing_locations(jit_tree)
-    _move_future_imports_to_front(jit_tree)
     jit_code = ast.unparse(jit_tree)
     
     return aot_code, jit_code#, flat
