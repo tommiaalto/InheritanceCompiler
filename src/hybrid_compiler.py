@@ -74,6 +74,8 @@ RULES THE COMPILER ENFORCES
        append parameters only when each appended parameter has a default.
 
 KNOWN LIMITS / UNTESTED
+    * Integer-valued Enum and IntEnum classes are lowered to module-level integer constants;
+      enum annotations become int. Other enum value types are rejected.
     * JIT object construction supports simple dataclasses with primitive fields only.
     * Existing object returns use a weak Python registry; new objects transfer their
       memory array to the Python proxy. Storing newly created objects in JIT refs is unsupported.
@@ -366,6 +368,136 @@ def _lower_dataclass_class(node: ast.ClassDef) -> None:
     ast.fix_missing_locations(node)
 
 
+def _enum_base_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _enum_member_value(node: ast.AST) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        value = node.operand.value
+        return value if isinstance(node.op, ast.UAdd) else -value
+    raise CompileError("Enum members must have integer values.")
+
+
+class _EnumLowering(ast.NodeTransformer):
+    def __init__(self, members: dict[str, dict[str, str]]) -> None:
+        self.members = members
+
+    def _owner_name(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name) and node.id in self.members:
+            return node.id
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "enum"
+            and node.attr in self.members
+        ):
+            return node.attr
+        return ""
+
+    def _annotation(self, node: ast.AST) -> ast.AST:
+        if isinstance(node, ast.Name) and node.id in self.members:
+            return ast.Name(id="int", ctx=ast.Load())
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "enum"
+            and node.attr in self.members
+        ):
+            return ast.Name(id="int", ctx=ast.Load())
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in self.members:
+            return ast.Constant(value="int")
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute):
+        self.generic_visit(node)
+        owner = self._owner_name(node.value)
+        if owner and node.attr in self.members[owner]:
+            return ast.Name(id=self.members[owner][node.attr], ctx=node.ctx)
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        node.annotation = self._annotation(node.annotation)
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg):
+        if node.annotation is not None:
+            node.annotation = self._annotation(node.annotation)
+        return self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        if node.returns is not None:
+            node.returns = self._annotation(node.returns)
+        return self.generic_visit(node)
+
+
+def _lower_enums(tree: ast.Module) -> ast.Module:
+    members: dict[str, dict[str, str]] = {}
+    body: list[ast.stmt] = []
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or not {
+            _enum_base_name(base) for base in node.bases
+        } & {"Enum", "IntEnum"}:
+            body.append(node)
+            continue
+
+        if node.name in members:
+            raise CompileError(f"Duplicate enum class '{node.name}'.")
+
+        enum_members: dict[str, str] = {}
+        assignments: list[ast.stmt] = []
+        for item in node.body:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
+                continue
+            if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                name = item.targets[0].id
+                value = _enum_member_value(item.value)
+            elif (
+                isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and item.value is not None
+            ):
+                name = item.target.id
+                value = _enum_member_value(item.value)
+            else:
+                raise CompileError("Enum classes may only contain integer member assignments.")
+
+            constant_name = f"CONST_{node.name}_{name}"
+            enum_members[name] = constant_name
+            assignments.append(
+                ast.Assign(
+                    targets=[ast.Name(id=constant_name, ctx=ast.Store())],
+                    value=ast.Constant(value=value),
+                )
+            )
+
+        if not enum_members:
+            raise CompileError(f"Enum class '{node.name}' has no members.")
+        members[node.name] = enum_members
+        body.extend(assignments)
+
+    if not members:
+        return tree
+
+    tree.body = body
+    tree = _EnumLowering(members).visit(tree)
+    ast.fix_missing_locations(tree)
+    return tree
+
+
 def _lower_dataclasses(tree: ast.Module) -> ast.Module:
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
@@ -416,7 +548,7 @@ class HybridCompiler:
     def compile_tree(self, tree: ast.Module) -> str:
         """Compile an already-parsed (possibly merged multi-module) tree.  ClassDef nodes may
         carry an `_hybrid_file` attribute, used to attribute errors to their source file."""
-        tree = _lower_dataclasses(copy.deepcopy(tree))
+        tree = _lower_dataclasses(_lower_enums(copy.deepcopy(tree)))
         self._reset()
         self._parse(tree)
         self._build_mro()

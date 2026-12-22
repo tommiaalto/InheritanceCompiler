@@ -49,6 +49,10 @@ The hybrid compiler lowers it to an explicit annotated class with a generated
 `__post_init__` through a regular internal method name. `default_factory` is not
 supported yet. The `@c` marker alias is accepted alongside `@compiled`.
 
+## Integer enums
+
+Integer-valued `Enum` and `IntEnum` classes are lowered before dataclass lowering. Each member becomes a module-level `CONST_<Enum>_<MEMBER>` integer constant, and enum annotations become `int`. Non-integer enum values are rejected.
+
 ## Compiled object creation and returns
 
 Simple `@compiled` dataclasses with primitive fields can be constructed inside
