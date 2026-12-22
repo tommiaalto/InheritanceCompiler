@@ -22,7 +22,7 @@ LAYOUT
 
 WHAT build() DOES (runs when the package is first imported)
     1. scan   every .py under source_dir with the AST (no user code is imported) and keep
-              the modules that contain at least one @compiled class
+              the modules that contain at least one @compiled class or Enum/IntEnum class
     2. hash   those files' contents + the compiler's own source -> compare with the hash
               stored in the first line of compiled.py
     3. if unchanged: do nothing (fast path, just reading + hashing a few files)
@@ -54,6 +54,16 @@ from typing import Optional
 
 import hybrid_compiler
 from hybrid_compiler import CompileError, HybridCompiler, _is_marked
+
+
+def _is_enum_class(node: ast.AST) -> bool:
+    if not isinstance(node, ast.ClassDef):
+        return False
+    return any(
+        (isinstance(base, ast.Name) and base.id in {"Enum", "IntEnum"})
+        or (isinstance(base, ast.Attribute) and base.attr in {"Enum", "IntEnum"})
+        for base in node.bases
+    )
 
 HASH_PREFIX = "# hybrid-hash: "
 
@@ -132,7 +142,7 @@ class HybridCompilerManager:
             except SyntaxError as e:
                 raise CompileError(f"{path}: {e}") from e
             classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef) and _is_marked(n.decorator_list)]
-            if not classes:
+            if not classes and not any(_is_enum_class(n) for n in tree.body):
                 continue
             for n in tree.body:
                 if isinstance(n, ast.ClassDef):
