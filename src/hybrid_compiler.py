@@ -59,7 +59,9 @@ DEBUG MODE
 
 RULES THE COMPILER ENFORCES
     1. JIT writes DATA, Python writes POINTERS.  JIT code may not re-point refs,
-       assign lists / arrays, append to lists, or construct compiled objects.
+       assign lists / arrays, append to lists, or overwrite object references.
+       Simple dataclass constructors with primitive fields may create objects;
+       created objects must be returned to Python, not stored in object refs.
     2. A @compiled method may only call other @compiled methods (checked line by line).
     3. A @compiled method may only touch typed fields (float/int/bool, compiled-class refs,
        list[Class], np.ndarray[dtype, ndim]).  Strings/dicts etc. are Python-only
@@ -72,7 +74,11 @@ RULES THE COMPILER ENFORCES
        append parameters only when each appended parameter has a default.
 
 KNOWN LIMITS / UNTESTED
-    * Methods that return objects are not supported (return numbers/bools/None).
+    * Integer-valued Enum and IntEnum classes are lowered to module-level integer constants;
+      enum annotations become int. Other enum value types are rejected.
+    * JIT object construction supports simple dataclasses with primitive fields only.
+    * Existing object returns use a weak Python registry; new objects transfer their
+      memory array to the Python proxy. Storing newly created objects in JIT refs is unsupported.
     * Mutual recursion between @compiled methods may need explicit Numba signatures.
     * Numba-specific pieces (carray over a voidptr with a record dtype, records with
       explicit offsets, passing a record from carray(...)[0] to another njit function and
@@ -186,6 +192,8 @@ class ClassInfo:
     sigs: dict[str, list[Param]] = field(default_factory=dict)
     py_nodes: list[ast.stmt] = field(default_factory=list)         # copied verbatim into the proxy
     file: str = "<source>"                                         # for error messages
+    return_types: dict[str, Optional[str]] = field(default_factory=dict)
+    dataclass_init: Optional[ast.FunctionDef] = None
 
 
 @dataclass
@@ -203,16 +211,307 @@ class Ptr:
     t: str
     a: str
     is_self: bool = False
+    array: Optional[str] = None
 
 
 def _is_marked(decorators: list[ast.expr]) -> bool:
-    """True if the decorator list contains `c` or `c()`."""
+    """True if the decorator list contains `compiled`, `c`, or their calls."""
     for d in decorators:
-        if isinstance(d, ast.Name) and d.id == "compiled":
+        if isinstance(d, ast.Name) and d.id in {"compiled", "c"}:
             return True
-        if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "compiled":
+        if (
+            isinstance(d, ast.Call)
+            and isinstance(d.func, ast.Name)
+            and d.func.id in {"compiled", "c"}
+        ):
             return True
     return False
+
+
+def _is_dataclass_decorator(decorator: ast.expr) -> bool:
+    if isinstance(decorator, ast.Name) and decorator.id == "dataclass":
+        return True
+    if isinstance(decorator, ast.Attribute) and decorator.attr == "dataclass":
+        return True
+    if isinstance(decorator, ast.Call):
+        return _is_dataclass_decorator(decorator.func)
+    return False
+
+
+def _dataclass_field_default(field: ast.AnnAssign):
+    if field.value is None:
+        return None
+
+    is_field_call = (
+        isinstance(field.value, ast.Call)
+        and (
+            (isinstance(field.value.func, ast.Name) and field.value.func.id == "field")
+            or (isinstance(field.value.func, ast.Attribute) and field.value.func.attr == "field")
+        )
+    )
+
+    if is_field_call:
+        for keyword in field.value.keywords:
+            if keyword.arg == "default":
+                return keyword.value
+        if any(keyword.arg == "default_factory" for keyword in field.value.keywords):
+            raise CompileError("dataclasses.field(default_factory=...) is not supported yet.")
+        return None
+
+    return field.value
+
+
+def _lower_dataclass_class(node: ast.ClassDef) -> None:
+    node.decorator_list = [
+        decorator
+        for decorator in node.decorator_list
+        if not _is_dataclass_decorator(decorator)
+    ]
+
+    if any(
+        isinstance(item, ast.FunctionDef) and item.name == "__init__"
+        for item in node.body
+    ):
+        return
+
+    fields = [
+        item
+        for item in node.body
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+    ]
+    init_arguments = ast.arguments(
+        posonlyargs=[],
+        args=[ast.arg(arg="self")],
+        vararg=None,
+        kwonlyargs=[],
+        kw_defaults=[],
+        defaults=[],
+    )
+    init_body = []
+    default_seen = False
+
+    for field in fields:
+        init_arguments.args.append(
+            ast.arg(
+                arg=field.target.id,
+                annotation=copy.deepcopy(field.annotation),
+            )
+        )
+        default_value = _dataclass_field_default(field)
+        field.value = None
+
+        if default_value is not None:
+            default_seen = True
+            init_arguments.defaults.append(copy.deepcopy(default_value))
+        elif default_seen:
+            raise CompileError(
+                f"Non-default dataclass field {field.target.id!r} follows a default field."
+            )
+
+        init_body.append(
+            ast.Assign(
+                targets=[
+                    ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr=field.target.id,
+                        ctx=ast.Store(),
+                    )
+                ],
+                value=ast.Name(id=field.target.id, ctx=ast.Load()),
+            )
+        )
+
+    post_init_method = next(
+        (
+            item
+            for item in node.body
+            if isinstance(item, ast.FunctionDef) and item.name == "__post_init__"
+        ),
+        None,
+    )
+
+    if post_init_method is not None:
+        post_init_method.name = "_dataclass_post_init"
+        init_body.append(
+            ast.Expr(
+                value=ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Name(id="self", ctx=ast.Load()),
+                        attr="_dataclass_post_init",
+                        ctx=ast.Load(),
+                    ),
+                    args=[],
+                    keywords=[],
+                )
+            )
+        )
+
+    init_method = ast.FunctionDef(
+        name="__init__",
+        args=init_arguments,
+        body=init_body,
+        decorator_list=[],
+        returns=None,
+    )
+    init_method._hybrid_dataclass_init = True
+    insertion_index = 0
+
+    if (
+        node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    ):
+        insertion_index = 1
+
+    node.body.insert(insertion_index, init_method)
+    ast.fix_missing_locations(node)
+
+
+def _enum_base_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _enum_member_value(node: ast.AST) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        value = node.operand.value
+        return value if isinstance(node.op, ast.UAdd) else -value
+    raise CompileError("Enum members must have integer values.")
+
+
+class _EnumLowering(ast.NodeTransformer):
+    def __init__(self, members: dict[str, dict[str, str]]) -> None:
+        self.members = members
+
+    def _owner_name(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name) and node.id in self.members:
+            return node.id
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "enum"
+            and node.attr in self.members
+        ):
+            return node.attr
+        return ""
+
+    def _annotation(self, node: ast.AST) -> ast.AST:
+        if isinstance(node, ast.Name) and node.id in self.members:
+            return ast.Name(id="int", ctx=ast.Load())
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "enum"
+            and node.attr in self.members
+        ):
+            return ast.Name(id="int", ctx=ast.Load())
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in self.members:
+            return ast.Constant(value="int")
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute):
+        self.generic_visit(node)
+        owner = self._owner_name(node.value)
+        if owner and node.attr in self.members[owner]:
+            return ast.Name(id=self.members[owner][node.attr], ctx=node.ctx)
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        node.annotation = self._annotation(node.annotation)
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg):
+        if node.annotation is not None:
+            node.annotation = self._annotation(node.annotation)
+        return self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        if node.returns is not None:
+            node.returns = self._annotation(node.returns)
+        return self.generic_visit(node)
+
+
+def _lower_enums(tree: ast.Module) -> ast.Module:
+    members: dict[str, dict[str, str]] = {}
+    body: list[ast.stmt] = []
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or not {
+            _enum_base_name(base) for base in node.bases
+        } & {"Enum", "IntEnum"}:
+            body.append(node)
+            continue
+
+        if node.name in members:
+            raise CompileError(f"Duplicate enum class '{node.name}'.")
+
+        enum_members: dict[str, str] = {}
+        assignments: list[ast.stmt] = []
+        for item in node.body:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
+                continue
+            if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                name = item.targets[0].id
+                value = _enum_member_value(item.value)
+            elif (
+                isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and item.value is not None
+            ):
+                name = item.target.id
+                value = _enum_member_value(item.value)
+            else:
+                raise CompileError("Enum classes may only contain integer member assignments.")
+
+            constant_name = f"CONST_{node.name}_{name}"
+            enum_members[name] = constant_name
+            assignments.append(
+                ast.Assign(
+                    targets=[ast.Name(id=constant_name, ctx=ast.Store())],
+                    value=ast.Constant(value=value),
+                )
+            )
+
+        if not enum_members:
+            raise CompileError(f"Enum class '{node.name}' has no members.")
+        members[node.name] = enum_members
+        body.extend(assignments)
+
+    if not members:
+        return tree
+
+    tree.body = body
+    tree = _EnumLowering(members).visit(tree)
+    ast.fix_missing_locations(tree)
+    return tree
+
+
+def _lower_dataclasses(tree: ast.Module) -> ast.Module:
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+
+        has_compiled_marker = any(_is_marked([decorator]) for decorator in node.decorator_list)
+        has_dataclass_marker = any(
+            _is_dataclass_decorator(decorator) for decorator in node.decorator_list
+        )
+
+        if has_compiled_marker and has_dataclass_marker:
+            _lower_dataclass_class(node)
+
+    return tree
 
 
 # =====================================================================
@@ -249,6 +548,7 @@ class HybridCompiler:
     def compile_tree(self, tree: ast.Module) -> str:
         """Compile an already-parsed (possibly merged multi-module) tree.  ClassDef nodes may
         carry an `_hybrid_file` attribute, used to attribute errors to their source file."""
+        tree = _lower_dataclasses(_lower_enums(copy.deepcopy(tree)))
         self._reset()
         self._parse(tree)
         self._build_mro()
@@ -369,8 +669,6 @@ class HybridCompiler:
                 params.append(Param(arg.arg, "ent", s, ent=s, default=dflt))
             else:
                 params.append(Param(arg.arg, "pass", ast.unparse(arg.annotation), default=dflt))
-        if fn.returns is not None and self._ann_name(fn.returns) in self.class_names:
-            raise CompileError(f"{cls}.{fn.name}: returning compiled objects from @compiled methods is not supported")
         return params
 
     def _parse_class(self, node: ast.ClassDef, tid: int):
@@ -417,6 +715,12 @@ class HybridCompiler:
                     raise CompileError(f"{node.name}.{item.name}: a @compiled method cannot carry other decorators")
                 info.jit_methods[item.name] = item
                 info.sigs[item.name] = self._make_sig(node.name, item)
+                returns = self._ann_name(item.returns)
+                info.return_types[item.name] = returns if returns in self.class_names else None
+            elif (isinstance(item, ast.FunctionDef) and item.name == "__init__"
+                  and getattr(item, "_hybrid_dataclass_init", False)):
+                info.dataclass_init = item
+                info.py_nodes.append(item)
             else:
                 info.py_nodes.append(item)            # plain python method / docstring / etc.
         self.classes[node.name] = info
@@ -489,6 +793,33 @@ class HybridCompiler:
 
     def sig_of(self, cls: str, m: str) -> list[Param]:
         return self.classes[self.find_method(cls, m)].sigs[m]
+
+    def return_of(self, cls: str, m: str) -> Optional[str]:
+        info = self.classes[self.find_method(cls, m)]
+        return info.return_types.get(m)
+
+    def constructor_sig(self, cls: str) -> Optional[list[Param]]:
+        info = self.classes[cls]
+        init = info.dataclass_init
+        if init is None:
+            return None
+        assignments = {}
+        for stmt in init.body:
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Attribute)
+                    and isinstance(stmt.targets[0].value, ast.Name)
+                    and stmt.targets[0].value.id == "self"
+                    and isinstance(stmt.value, ast.Name)):
+                return None
+            assignments[stmt.targets[0].attr] = stmt.value.id
+        sig = self._make_sig(cls, init)
+        if set(assignments) != {p.name for p in sig}:
+            return None
+        for name in assignments:
+            field = self.fields[cls].get(name)
+            if field is None or field.kind != "prim":
+                return None
+        return sig
 
     @staticmethod
     def flat_params(sig: list[Param]) -> list[str]:
@@ -617,6 +948,38 @@ class HybridCompiler:
                 jit_src.append(f"# {info.file}:{fn.lineno}  {cls}.{m}")
                 jit_src.append(ast.unparse(Lowerer(self, cls, m).lower(fn)))
                 jit_src.append("")
+        constructor_src: list[str] = []
+        for cls, info in self.classes.items():
+            sig = self.constructor_sig(cls)
+            if sig is None:
+                continue
+            params = ", ".join(self.flat_params(sig))
+            lines = [
+                "@njit(cache=True)",
+                f"def construct_{cls}({params}):",
+                f"    mem = np.zeros({self.layouts[cls].itemsize // 8}, dtype=np.int64)",
+                "    addr = mem.ctypes.data",
+                f"    row = carray(_to_voidptr(addr), (1,), {self.proj_of[(cls, cls)]})[0]",
+                f"    row.type_id = TYPE_{cls.upper()}",
+            ]
+            for stmt in info.dataclass_init.body:
+                field = stmt.targets[0].attr
+                value = stmt.value.id
+                lines.append(f"    row.{field} = {value}")
+            lines.append(f"    return TYPE_{cls.upper()}, addr, mem")
+            constructor_src.append("\n".join(lines) + "\n")
+        memory_view_src = [
+            "@njit(cache=True)",
+            "def object_memory_view(obj_type, obj_addr):",
+            "    if obj_addr == 0:",
+            "        return np.zeros(0, dtype=np.int64)",
+        ]
+        for cls in self.classes:
+            memory_view_src.extend([
+                f"    if obj_type == TYPE_{cls.upper()}:",
+                f"        return carray(_to_voidptr(obj_addr), ({self.layouts[cls].itemsize // 8},), np.int64)",
+            ])
+        memory_view_src.append("    raise ValueError('unknown compiled object type')")
         synth_src: list[str] = []
         for cls, info in self.classes.items():
             for name, fn in info.synth.items():
@@ -649,6 +1012,8 @@ class HybridCompiler:
         out.append(_ANCESTRY_FUNCS)
 
         out.append(self._array_helpers())
+        out.append("\n".join(memory_view_src) + "\n")
+        out.extend(constructor_src)
         out.append("# --- @compiled methods lowered to flat numba functions (self is a numpy record) " + "-" * 8)
         out.extend(jit_src)
         out.append("# --- generated accessor methods: field access through a pointer = a method call " + "-" * 3)
@@ -667,6 +1032,10 @@ class HybridCompiler:
         out.append("# --- Proxy classes (own their row; plain python outside the hot path) " + "-" * 5)
         for cls in sorted(self.classes, key=lambda x: (len(self.mro[x]), self.classes[x].tid)):
             out.append(self._gen_proxy(cls))
+        out.append("# --- Runtime type id to proxy class map " + "-" * 20)
+        out.append("_TYPE_TO_CLASS = {" + ", ".join(
+            f"TYPE_{cls.upper()}: {cls}" for cls in self.classes
+        ) + "}")
         return "\n".join(out) + "\n"
 
     @staticmethod
@@ -811,7 +1180,10 @@ class HybridCompiler:
                 call.append(f"*_ent_pair({p.name}, {p.ent!r})")
             else:
                 call.append(p.name)
-        return f"def {m}({ast.unparse(args)}):\n    return {cls}__{m}({', '.join(call)})\n"
+        call_src = f"{cls}__{m}({', '.join(call)})"
+        if self.classes[cls].return_types.get(m) in self.class_names:
+            call_src = f"_object_from_result({call_src})"
+        return f"def {m}({ast.unparse(args)}):\n    return {call_src}\n"
 
     def _gen_proxy(self, cls: str) -> str:
         info = self.classes[cls]
@@ -859,8 +1231,10 @@ class Lowerer(ast.NodeTransformer):
         self.cls = cls
         self.method = method
         self.locals: dict[str, str] = {}      # local/param name -> static class (object-valued)
+        self.object_arrays: dict[str, str] = {}
         self.narrowed: dict[str, str] = {}
         self.tmp = 0
+        self.return_type = comp.return_of(cls, method)
 
     # ---- small utilities ---------------------------------------------------
     def _err(self, node, msg):
@@ -940,7 +1314,8 @@ class Lowerer(ast.NodeTransformer):
             if node.id == "self":
                 ptr = Ptr(self.cls, "self_type", "self_addr", True)
             elif node.id in self.locals:
-                ptr = Ptr(self.locals[node.id], f"{node.id}_type", f"{node.id}_addr")
+                ptr = Ptr(self.locals[node.id], f"{node.id}_type", f"{node.id}_addr",
+                          array=self.object_arrays.get(node.id))
         elif isinstance(node, ast.Attribute):
             owner = self.ptr(node.value)
             if owner is not None:
@@ -1034,11 +1409,36 @@ class Lowerer(ast.NodeTransformer):
         if isinstance(tgt, ast.Name):
             if tgt.id == "self":
                 self._err(node, "cannot rebind self")
-            p = self.ptr(node.value)
+            value = node.value
+            if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                    and value.func.id in self.c.classes):
+                cls = value.func.id
+                sig = self.c.constructor_sig(cls)
+                if sig is None:
+                    self._err(value, f"constructing '{cls}' in JIT code requires a simple dataclass with primitive fields")
+                args = self._expand(value, self._bind(value, sig, f"{cls}()"))
+                self.declare(tgt.id, cls, node)
+                mem = f"{tgt.id}_mem"
+                self.object_arrays[tgt.id] = mem
+                call = ast.Call(func=ast.Name(id=f"construct_{cls}", ctx=ast.Load()), args=args, keywords=[])
+                return ast.parse(f"{tgt.id}_type, {tgt.id}_addr, {mem} = {ast.unparse(call)}").body[0]
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+                owner = self.ptr(value.func.value)
+                if owner is not None:
+                    ret = self.c.return_of(owner.cls, value.func.attr)
+                    if ret in self.c.classes:
+                        self.declare(tgt.id, ret, node)
+                        mem = f"{tgt.id}_mem"
+                        self.object_arrays[tgt.id] = mem
+                        call = self.visit_Call(value)
+                        return ast.parse(f"{tgt.id}_type, {tgt.id}_addr, {mem} = {ast.unparse(call)}").body[0]
+            p = self.ptr(value)
             if p is not None:                           # x = <object>   -> two ints
                 self.declare(tgt.id, p.cls, node)
+                self.object_arrays.pop(tgt.id, None)
                 return ast.parse(f"{tgt.id}_type, {tgt.id}_addr = {p.t}, {p.a}").body[0]
-            if isinstance(node.value, ast.Constant) and node.value.value is None and tgt.id in self.locals:
+            if isinstance(value, ast.Constant) and value.value is None and tgt.id in self.locals:
+                self.object_arrays.pop(tgt.id, None)
                 return ast.parse(f"{tgt.id}_type, {tgt.id}_addr = 0, 0").body[0]
         if isinstance(tgt, ast.Attribute):
             owner = self.ptr(tgt.value)
@@ -1178,6 +1578,20 @@ class Lowerer(ast.NodeTransformer):
             return self._e(f"{lp.a} {sym} {rp.a}")         # same address <=> same object
         self._err(node, "cannot compare an object with a non-object")
 
+    # ---- returns --------------------------------------------------------------
+    def visit_Return(self, node: ast.Return):
+        if self.return_type is None:
+            return self.generic_visit(node)
+        if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+            return ast.parse("return 0, 0, np.zeros(0, dtype=np.int64)").body[0]
+        ptr = self.ptr(node.value)
+        if ptr is not None:
+            mem = ptr.array or f"object_memory_view({ptr.t}, {ptr.a})"
+            return ast.parse(f"return {ptr.t}, {ptr.a}, {mem}").body[0]
+        if isinstance(node.value, ast.Call):
+            return self.generic_visit(node)
+        self._err(node.value, "object-returning methods must return a compiled object or None")
+
     # ---- calls ---------------------------------------------------------------
     def _bind(self, node: ast.Call, sig: list[Param], what: str) -> list[tuple[Param, ast.expr]]:
         """Match call arguments to the signature (positional, keyword, defaults)."""
@@ -1244,7 +1658,12 @@ class Lowerer(ast.NodeTransformer):
             if lst is not None:
                 return self._e(self.col(lst[0], lst[1], lst[1].name + "_count"))
         if isinstance(f, ast.Name) and f.id in self.c.classes:
-            self._err(node, f"cannot construct compiled objects ('{f.id}(...)') in JIT code; create them in Python")
+            cls = f.id
+            sig = self.c.constructor_sig(cls)
+            if sig is None:
+                self._err(node, f"constructing '{cls}' in JIT code requires a simple dataclass with primitive fields")
+            args = self._expand(node, self._bind(node, sig, f"{cls}()"))
+            return ast.Call(func=ast.Name(id=f"construct_{cls}", ctx=ast.Load()), args=args, keywords=[])
         # super().m(...)
         if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Call)
                 and isinstance(f.value.func, ast.Name) and f.value.func.id == "super"):
@@ -1375,6 +1794,35 @@ _RUNTIME = '''
 # Python runtime: proxy base class + helpers.  Runs outside the hot path.
 # =====================================================================
 from collections.abc import MutableSequence
+import weakref
+
+
+_OBJECT_REGISTRY = {}
+
+
+def _register_object(obj):
+    addr = obj._addr
+
+    def remove(ref):
+        if _OBJECT_REGISTRY.get(addr) is ref:
+            _OBJECT_REGISTRY.pop(addr, None)
+
+    _OBJECT_REGISTRY[addr] = weakref.ref(obj, remove)
+
+
+def _object_from_result(result):
+    obj_type, addr, mem = result
+    if addr == 0:
+        return None
+    ref = _OBJECT_REGISTRY.get(addr)
+    if ref is not None:
+        obj = ref()
+        if obj is not None and obj.TYPE_ID == obj_type:
+            return obj
+    cls = _TYPE_TO_CLASS.get(obj_type)
+    if cls is None:
+        raise TypeError(f"unknown compiled object type {obj_type}")
+    return cls._from_memory(mem, obj_type, addr)
 
 
 def _ent_pair(value, cls_name):
@@ -1526,6 +1974,19 @@ class HybridRoot:
         self._row['type_id'][0] = cls.TYPE_ID
         self._refs, self._arrays, self._views, self._recs = {}, {}, {}, {}
         self._lists = {n: _ObjList(self, n, cap, elem) for n, cap, elem in cls._OBJ_LIST_SPECS}
+        _register_object(self)
+        return self
+
+    @classmethod
+    def _from_memory(cls, mem, type_id, addr):
+        self = object.__new__(cls)
+        self._mem = mem
+        self._row = np.frombuffer(mem, dtype=cls._DTYPE, count=1)
+        self._row['type_id'][0] = type_id
+        self._addr = addr
+        self._refs, self._arrays, self._views, self._recs = {}, {}, {}, {}
+        self._lists = {n: _ObjList(self, n, cap, elem) for n, cap, elem in cls._OBJ_LIST_SPECS}
+        _register_object(self)
         return self
 
     def _view(self, ancestor):

@@ -1,7 +1,14 @@
 *.pyc
+*.pyo
 /dist
 pyproject.toml
 *.egg-info
 .venv/*
+__pycache__/
+compiled.py
+compiled.pyi
+_compiled_aot.py
+_compiled_jit.py
+.compiled.hash
 *.nbc
 *.nbi

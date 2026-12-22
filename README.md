@@ -40,3 +40,28 @@ those references and thread the registry through internal calls. When calling
 a compiled jitclass method directly from Python, pass the module's `__registry`
 as the first argument after the instance. Optional lists (or optional entries
 within these lists) are not supported; use an empty list instead of `None`.
+
+## Dataclasses and marker aliases
+
+A class marked with `@compiled` may also use `@dataclass` (including `frozen=True`).
+The hybrid compiler lowers it to an explicit annotated class with a generated
+`__init__`, preserving field defaults, `dataclasses.field(default=...)`, and
+`__post_init__` through a regular internal method name. `default_factory` is not
+supported yet. The `@c` marker alias is accepted alongside `@compiled`.
+
+## Integer enums
+
+Integer-valued `Enum` and `IntEnum` classes are lowered before dataclass lowering. Each member becomes a module-level `CONST_<Enum>_<MEMBER>` integer constant, and enum annotations become `int`. Non-integer enum values are rejected.
+
+## Compiled object creation and returns
+
+Simple `@compiled` dataclasses with primitive fields can be constructed inside
+`@compiled` methods. The JIT allocates the object's memory array, initializes its
+fields, and returns that array to the Python facade, which takes ownership and
+builds the proxy. Compiled methods may also return existing objects or `None`;
+existing handles resolve through a weak proxy registry without keeping the
+object graph alive artificially.
+
+JIT constructors do not support array/metadata fields or `__post_init__`.
+Assigning object references or list elements inside JIT remains unsupported;
+only primitive field mutation is allowed.
